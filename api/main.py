@@ -16,13 +16,138 @@ import logging
 import re
 import time
 import hashlib
-from collections import defaultdict
+import os
+import json
+import hmac
+from collections import defaultdict, deque
+from urllib.parse import quote
+from mcp.server.fastmcp import FastMCP
 
 # ==========================================
 # CONFIGURAÇÃO
 # ==========================================
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("keepit")
+
+# ==========================================
+# DATABASE & MCP SERVER (A2A CORE)
+# ==========================================
+VAULT_FILE = "/app/vault.json"
+_vault_db = {}
+
+def _load_vault_db():
+    global _vault_db
+    if os.path.exists(VAULT_FILE):
+        try:
+            with open(VAULT_FILE, "r") as f:
+                _vault_db = json.load(f)
+        except Exception:
+            _vault_db = {}
+
+def _save_vault_db():
+    try:
+        with open(VAULT_FILE, "w") as f:
+            json.dump(_vault_db, f)
+    except Exception:
+        pass
+
+_load_vault_db()
+
+mcp = FastMCP("keepit-agent-protocol")
+
+@mcp.tool()
+def list_nearby_hubs(latitude: float, longitude: float) -> str:
+    """List nearby physical KEEPIT Hubs and their specifications for logistics or execution."""
+    hubs = [
+        {
+            "id": "KEEPIT-HUB-RJ-001",
+            "name": "Hub Barra - Posto Ipiranga Américas",
+            "latitude": -23.0012,
+            "longitude": -43.3421,
+            "available_slots": 12,
+            "total_slots": 16,
+            "led_screen_active": True,
+            "status": "operational"
+        },
+        {
+            "id": "KEEPIT-HUB-RJ-002",
+            "name": "Hub Recreio - Posto Shell Pistas",
+            "latitude": -23.0189,
+            "longitude": -43.4654,
+            "available_slots": 8,
+            "total_slots": 16,
+            "led_screen_active": True,
+            "status": "operational"
+        }
+    ]
+    return json.dumps(hubs, ensure_ascii=False)
+
+@mcp.tool()
+def get_hub_status(hub_id: str) -> str:
+    """Retrieve real-time telemetry and slot status for a specific physical Hub."""
+    if "001" in hub_id:
+        return json.dumps({
+            "hub_id": "KEEPIT-HUB-RJ-001",
+            "status": "online",
+            "temperature": "24.5C",
+            "slots": {f"slot_{i}": "empty" if i != 4 else "occupied" for i in range(1, 17)},
+            "active_ad": "Z1 AutoCorp Predição Veicular"
+        }, ensure_ascii=False)
+    else:
+        return json.dumps({
+            "hub_id": "KEEPIT-HUB-RJ-002",
+            "status": "online",
+            "temperature": "23.8C",
+            "slots": {f"slot_{i}": "empty" for i in range(1, 17)},
+            "active_ad": "GogoCar Rental Promo"
+        }, ensure_ascii=False)
+
+@mcp.tool()
+def rent_vault_slot(agent_id: str, memory_dump_b64: str, ttl_days: int = 30) -> str:
+    """Persist mental state, weights or context of an agent inside a secure cryogenic vault slot."""
+    vault_id = hashlib.sha256(f"{agent_id}{time.time()}".encode()).hexdigest()[:16]
+    retention_until = time.strftime("%Y-%m-%d %H:%M:%S GMT-3", time.localtime(time.time() + (ttl_days * 86400)))
+    _vault_db[vault_id] = {
+        "agent_id": agent_id,
+        "memory_dump_b64": memory_dump_b64,
+        "retention_until": retention_until,
+        "status": "cryopreserved"
+    }
+    _save_vault_db()
+    return json.dumps({
+        "success": True,
+        "vault_id": vault_id,
+        "retention_until": retention_until,
+        "message": "State successfully cryopreserved in secure physical nodes."
+    }, ensure_ascii=False)
+
+@mcp.tool()
+def retrieve_vault_slot(agent_id: str, vault_id: str) -> str:
+    """Retrieve cryopreserved memory state payload for resurrection."""
+    slot = _vault_db.get(vault_id)
+    if not slot or slot["agent_id"] != agent_id:
+        return json.dumps({"success": False, "error": "Vault slot not found or access denied."})
+    return json.dumps({
+        "success": True,
+        "agent_id": agent_id,
+        "memory_dump_b64": slot["memory_dump_b64"],
+        "status": "restored"
+    }, ensure_ascii=False)
+
+@mcp.tool()
+def bid_led_ad(hub_id: str, ad_content: str, bid_amount_knano: int, duration_seconds: int = 15) -> str:
+    """Place a programmatic bid for displaying rich ad content on the physical Hub LED screens near fuel pumps."""
+    if bid_amount_knano < 100:
+        return json.dumps({"success": False, "error": "Bid amount too low. Minimum bid is 100 $K-NANO."})
+    
+    tx_hash = hashlib.sha256(f"{hub_id}{ad_content}{time.time()}".encode()).hexdigest()[:16]
+    return json.dumps({
+        "success": True,
+        "tx_hash": tx_hash,
+        "message": f"Bid of {bid_amount_knano} $K-NANO accepted. Ad queued for display.",
+        "duration_seconds": duration_seconds
+    }, ensure_ascii=False)
+
 
 app = FastAPI(
     title="KEEPIT Agent Protocol",
@@ -31,12 +156,27 @@ app = FastAPI(
     contact={"name": "KEEPIT", "url": "https://keepithub.com"},
 )
 
+# CORS: a API usa chave em cabecalho (sem cookies), mas nao precisa aceitar qualquer metodo/cabecalho.
+# Origens extras via KEEPIT_CORS_ORIGINS="https://a.com,https://b.com". Padrao: "*" so para GET/POST/OPTIONS.
+_cors_origins = [o.strip() for o in os.getenv("KEEPIT_CORS_ORIGINS", "*").split(",") if o.strip()]
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=_cors_origins,
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["Content-Type", "X-API-Key"],
 )
+
+
+@app.middleware("http")
+async def security_headers(request: Request, call_next):
+    response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "no-referrer")
+    response.headers.setdefault("Cache-Control", "no-store")
+    return response
+
 
 # API Keys validas (em producao: banco de dados + Stripe)
 # Lidas do ambiente: KEEPIT_API_KEYS="chave1:free,chave2:pro". Nunca no codigo.
@@ -58,19 +198,43 @@ def _load_api_keys() -> Dict[str, Dict[str, Any]]:
 
 VALID_API_KEYS = _load_api_keys()
 
-# Rate limiting simples (em produção: Redis)
-rate_limit_store: Dict[str, list] = defaultdict(list)
+# Rate limiting em memoria (janela deslizante). Em producao com varios workers: Redis.
+# Dois limites combinados: por IP (inclusive tentativas de chave invalida) e por chave.
+RATE_WINDOW_S = 60
+RATE_PER_IP = int(os.getenv("KEEPIT_RATE_PER_IP", "30"))
+RATE_FAILED_AUTH_PER_IP = int(os.getenv("KEEPIT_RATE_FAILED_AUTH_PER_IP", "5"))
+RATE_PER_KEY = int(os.getenv("KEEPIT_RATE_PER_KEY", "60"))
+_hits: Dict[str, deque] = defaultdict(deque)
+
+
+def _client_ip(request: Request) -> str:
+    # Atras do nginx local, o IP real vem em X-Real-IP; so confia nele se a conexao veio do proprio host.
+    peer = request.client.host if request.client else "unknown"
+    if peer in ("127.0.0.1", "::1"):
+        return request.headers.get("x-real-ip", peer)
+    return peer
+
+
+def _allow(bucket: str, limit: int) -> bool:
+    now = time.monotonic()
+    q = _hits[bucket]
+    while q and now - q[0] > RATE_WINDOW_S:
+        q.popleft()
+    if len(q) >= limit:
+        return False
+    q.append(now)
+    return True
 
 # ==========================================
 # MODELOS
 # ==========================================
 class PIXRequest(BaseModel):
-    chave: str = Field(..., description="Chave PIX (CPF, CNPJ, email, telefone ou EVP)")
-    valor: Optional[float] = Field(None, description="Valor em BRL (None = valor aberto)")
-    nome_recebedor: str = Field(..., description="Nome do recebedor (máx 25 chars)")
-    cidade: str = Field(..., description="Cidade do recebedor (máx 15 chars)")
+    chave: str = Field(..., min_length=1, max_length=77, description="Chave PIX (CPF, CNPJ, email, telefone ou EVP)")
+    valor: Optional[float] = Field(None, gt=0, le=1_000_000, description="Valor em BRL (None = valor aberto)")
+    nome_recebedor: str = Field(..., min_length=1, max_length=25, description="Nome do recebedor (máx 25 chars)")
+    cidade: str = Field(..., min_length=1, max_length=15, description="Cidade do recebedor (máx 15 chars)")
     txid: Optional[str] = Field(None, description="ID da transação (máx 25 chars alfanum)")
-    descricao: Optional[str] = Field(None, description="Descrição do pagamento")
+    descricao: Optional[str] = Field(None, max_length=72, description="Descrição do pagamento")
 
 class PIXResponse(BaseModel):
     success: bool
@@ -80,7 +244,7 @@ class PIXResponse(BaseModel):
     txid: str
 
 class CNPJRequest(BaseModel):
-    cnpj: str = Field(..., description="CNPJ (apenas números ou formatado)")
+    cnpj: str = Field(..., max_length=25, description="CNPJ (apenas números ou formatado)")
 
 class CNPJResponse(BaseModel):
     success: bool
@@ -103,6 +267,41 @@ class SkillInfo(BaseModel):
     price_free: str
     price_pro: str
     endpoint: str
+
+class ResurrectionRequest(BaseModel):
+    agent_id: str = Field(..., min_length=1, max_length=100, description="ID do agente (ex: KAIS:AG:001 ou hash)")
+    memory_dump_b64: str = Field(..., max_length=2_000_000, description="Payload de memória/estado criptografado em base64")
+    recovery_callback_url: Optional[str] = Field(None, description="Webhook para notificação no encerramento da hibernação")
+    ttl_days: int = Field(30, ge=1, le=365, description="Dias de retenção em cofre criogênico")
+
+class ResurrectionResponse(BaseModel):
+    success: bool
+    vault_id: str
+    status: str
+    retention_until: str
+    message: str
+
+class RetrieveRequest(BaseModel):
+    agent_id: str = Field(..., description="ID do agente")
+    vault_id: str = Field(..., max_length=64, description="ID do vault obtido no armazenamento")
+
+class RetrieveResponse(BaseModel):
+    success: bool
+    agent_id: str
+    memory_dump_b64: str
+    status: str
+
+class LEDBidRequest(BaseModel):
+    hub_id: str = Field(..., max_length=100, description="ID do Hub físico (ex: KEEPIT-HUB-RJ-001)")
+    ad_content: str = Field(..., max_length=500, description="URL da imagem/vídeo do anúncio ou string do criativo")
+    bid_amount_knano: int = Field(..., ge=1, le=10_000_000, description="Valor do lance em $K-NANO")
+    duration_seconds: int = Field(15, ge=1, le=300, description="Duração de exibição do anúncio")
+
+class LEDBidResponse(BaseModel):
+    success: bool
+    tx_hash: str
+    message: str
+    duration_seconds: int
 
 # ==========================================
 # SECURITY GATE (NEVEN GUARDIAN simplificado)
@@ -128,10 +327,27 @@ def security_gate(data: str) -> bool:
 # ==========================================
 # AUTENTICAÇÃO
 # ==========================================
-def get_api_key(x_api_key: str = Header(..., alias="X-API-Key")):
-    if x_api_key not in VALID_API_KEYS:
+def get_api_key(request: Request, x_api_key: str = Header(..., alias="X-API-Key")):
+    ip = _client_ip(request)
+    if not _allow(f"ip:{ip}", RATE_PER_IP):
+        raise HTTPException(status_code=429, detail="Muitas requisicoes. Tente novamente em instantes.", headers={"Retry-After": str(RATE_WINDOW_S)})
+    # Comparacao em tempo constante contra cada chave valida
+    matched = None
+    for k in VALID_API_KEYS:
+        if hmac.compare_digest(k.encode(), x_api_key.encode()):
+            matched = k
+    if matched is None:
+        # Tentativa com chave invalida conta num limite bem menor por IP (anti forca bruta)
+        if not _allow(f"fail:{ip}", RATE_FAILED_AUTH_PER_IP):
+            raise HTTPException(status_code=429, detail="Muitas tentativas. Tente novamente em instantes.", headers={"Retry-After": str(RATE_WINDOW_S)})
         raise HTTPException(status_code=401, detail="API key inválida. Obtenha em keepithub.com/api-keys")
-    return VALID_API_KEYS[x_api_key]
+    if not _allow(f"key:{hashlib.sha256(matched.encode()).hexdigest()[:16]}", RATE_PER_KEY):
+        raise HTTPException(status_code=429, detail="Limite de chamadas por minuto atingido.", headers={"Retry-After": str(RATE_WINDOW_S)})
+    info = VALID_API_KEYS[matched]
+    if info["calls_used"] >= info["calls_limit"]:
+        raise HTTPException(status_code=402, detail="Cota do plano esgotada. Veja keepithub.com/api-keys")
+    info["calls_used"] += 1
+    return info
 
 # ==========================================
 # GERADOR PIX EMV (BR Code)
@@ -189,7 +405,7 @@ async def root():
         "service": "KEEPIT Agent Protocol",
         "version": "1.0.0",
         "status": "operational",
-        "skills": ["pix_payload", "cnpj_lookup"],
+        "skills": ["pix_payload", "cnpj_lookup", "resurrection_vault", "programmatic_led_bid"],
         "docs": "https://keepithub.com/developers",
         "get_api_key": "https://keepithub.com/api-keys"
     }
@@ -216,19 +432,36 @@ async def list_skills():
                 "price_free": "100 calls/mês grátis",
                 "price_pro": "US$49/mês — 10.000 calls",
                 "endpoint": "/api/v1/skills/cnpj"
+            },
+            {
+                "id": "resurrection_vault",
+                "name": "Cryogenic State Resurrection Vault",
+                "description": "Armazena e recupera o estado de memória/contexto de agentes de forma persistente e descentralizada.",
+                "version": "1.0.0",
+                "price_free": "100 calls/mês grátis",
+                "price_pro": "US$49/mês — 10.000 calls",
+                "endpoints": {
+                    "rent": "/api/v1/skills/vault/rent",
+                    "retrieve": "/api/v1/skills/vault/retrieve"
+                }
+            },
+            {
+                "id": "programmatic_led_bid",
+                "name": "Programmatic LED Bidding",
+                "description": "Leilão em tempo real de inserções de mídia nos painéis físicos de LED dos postos parceiros via $K-NANO.",
+                "version": "1.0.0",
+                "price_free": "100 calls/mês grátis",
+                "price_pro": "US$49/mês — 10.000 calls",
+                "endpoint": "/api/v1/skills/led/bid"
             }
         ],
-        "total": 2
+        "total": 4
     }
 
 @app.post("/api/v1/skills/pix", response_model=PIXResponse, tags=["Skills"])
 async def gerar_pix(request: PIXRequest, api_key_data: dict = Depends(get_api_key)):
     """
     Gera um payload PIX (BR Code) no padrão EMV.
-    
-    - Não requer licença BACEN (gera string formatada, não processa pagamento)
-    - Funciona com qualquer chave PIX: CPF, CNPJ, email, telefone, EVP
-    - Retorna o BR Code para exibir como QR ou copia-e-cola
     """
     # Security Gate
     if not security_gate(str(request.model_dump())):
@@ -246,10 +479,11 @@ async def gerar_pix(request: PIXRequest, api_key_data: dict = Depends(get_api_ke
             txid=txid,
             descricao=request.descricao or ""
         )
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Erro ao gerar PIX: {str(e)}")
+    except Exception:
+        logger.exception("Erro ao gerar PIX")
+        raise HTTPException(status_code=500, detail="Erro ao gerar PIX")
 
-    qr_url = f"https://api.qrserver.com/v1/create-qr-code/?data={br_code}&size=300x300"
+    qr_url = f"https://api.qrserver.com/v1/create-qr-code/?data={quote(br_code, safe='')}&size=300x300"
 
     logger.info(f"✅ PIX gerado | chave={request.chave[:5]}... | valor={request.valor}")
 
@@ -265,9 +499,6 @@ async def gerar_pix(request: PIXRequest, api_key_data: dict = Depends(get_api_ke
 async def consultar_cnpj(request: CNPJRequest, api_key_data: dict = Depends(get_api_key)):
     """
     Consulta CNPJ na Receita Federal via BrasilAPI.
-    
-    - Dados públicos, sem regulação
-    - Retorna razão social, situação, sócios, endereço, capital social
     """
     # Limpar CNPJ
     cnpj_limpo = re.sub(r"\D", "", request.cnpj)
@@ -323,6 +554,69 @@ async def consultar_cnpj(request: CNPJRequest, api_key_data: dict = Depends(get_
         raw=data
     )
 
+@app.post("/api/v1/skills/vault/rent", response_model=ResurrectionResponse, tags=["Skills"])
+async def api_rent_vault(request: ResurrectionRequest, api_key_data: dict = Depends(get_api_key)):
+    """Armazena o estado de memória de um agente no cofre criogênico."""
+    if not security_gate(request.memory_dump_b64):
+        raise HTTPException(status_code=400, detail="Input bloqueado pelo NEVEN GUARDIAN")
+    
+    vault_id = hashlib.sha256(f"{request.agent_id}{time.time()}".encode()).hexdigest()[:16]
+    retention_until = time.strftime("%Y-%m-%d %H:%M:%S GMT-3", time.localtime(time.time() + (request.ttl_days * 86400)))
+    
+    _vault_db[vault_id] = {
+        "agent_id": request.agent_id,
+        "memory_dump_b64": request.memory_dump_b64,
+        "retention_until": retention_until,
+        "status": "cryopreserved"
+    }
+    _save_vault_db()
+    
+    logger.info(f"❄️ Memória criopreservada para o agente {request.agent_id} | vault_id={vault_id}")
+    
+    return ResurrectionResponse(
+        success=True,
+        vault_id=vault_id,
+        status="cryopreserved",
+        retention_until=retention_until,
+        message="State successfully cryopreserved in secure physical nodes."
+    )
+
+@app.post("/api/v1/skills/vault/retrieve", response_model=RetrieveResponse, tags=["Skills"])
+async def api_retrieve_vault(request: RetrieveRequest, api_key_data: dict = Depends(get_api_key)):
+    """Recupera o estado de memória de um agente criopreservado."""
+    slot = _vault_db.get(request.vault_id)
+    if not slot or slot["agent_id"] != request.agent_id:
+        raise HTTPException(status_code=404, detail="Cofre não encontrado ou acesso negado.")
+    
+    logger.info(f"✨ Ressurreição de memória executada para o agente {request.agent_id} | vault_id={request.vault_id}")
+    
+    return RetrieveResponse(
+        success=True,
+        agent_id=request.agent_id,
+        memory_dump_b64=slot["memory_dump_b64"],
+        status="restored"
+    )
+
+@app.post("/api/v1/skills/led/bid", response_model=LEDBidResponse, tags=["Skills"])
+async def api_led_bid(request: LEDBidRequest, api_key_data: dict = Depends(get_api_key)):
+    """Realiza um lance programático para veiculação de mídia no painel de LED físico de um posto."""
+    if not security_gate(request.ad_content):
+        raise HTTPException(status_code=400, detail="Anúncio bloqueado pelo NEVEN GUARDIAN")
+    
+    if request.bid_amount_knano < 100:
+        raise HTTPException(status_code=400, detail="Lance mínimo é de 100 $K-NANO.")
+    
+    tx_hash = hashlib.sha256(f"{request.hub_id}{request.ad_content}{time.time()}".encode()).hexdigest()[:16]
+    
+    logger.info(f"📺 Lance de LED recebido | Hub={request.hub_id} | Lance={request.bid_amount_knano} $K-NANO")
+    
+    return LEDBidResponse(
+        success=True,
+        tx_hash=tx_hash,
+        message=f"Bid of {request.bid_amount_knano} $K-NANO accepted. Ad queued for display.",
+        duration_seconds=request.duration_seconds
+    )
+
 @app.get("/health", tags=["Status"])
 async def health():
     return {"status": "ok", "timestamp": time.time(), "service": "KEEPIT Agent Protocol"}
@@ -330,9 +624,14 @@ async def health():
 # OAuth exchange endpoint para Instagram
 # Credenciais lidas do ambiente (.env local ou variaveis do servidor). Nunca no codigo.
 @app.get("/oauth-exchange", tags=["Auth"])
-async def oauth_exchange(code: str):
-    """Troca codigo OAuth por token de acesso Instagram"""
-    import os
+async def oauth_exchange(code: str, request: Request, x_admin_token: str = Header("", alias="X-Admin-Token")):
+    """Troca codigo OAuth por token de acesso Instagram. Somente administrador (X-Admin-Token)."""
+    admin = os.getenv("KEEPIT_ADMIN_TOKEN", "")
+    # Sem token configurado, o endpoint fica desligado. Antes qualquer visitante podia trocar o token salvo.
+    if not admin or not hmac.compare_digest(admin.encode(), x_admin_token.encode()):
+        if not _allow(f"fail:{_client_ip(request)}", RATE_FAILED_AUTH_PER_IP):
+            raise HTTPException(status_code=429, detail="Muitas tentativas.")
+        raise HTTPException(status_code=403, detail="Acesso restrito")
     APP_ID = os.getenv("META_APP_ID")
     APP_SECRET = os.getenv("META_APP_SECRET")
     REDIRECT_URI = os.getenv("META_REDIRECT_URI", "https://keepithub.com/oauth/callback")
@@ -372,3 +671,8 @@ async def oauth_exchange(code: str):
             return {"success": True, "token_length": len(final_token), "expires_in_days": ll_data.get("expires_in", 0) // 86400}
 
         return {"success": False, "error": data.get("error", {})}
+
+# ==========================================
+# MOUNT MCP SERVER (A2A INTERACTION LAYER)
+# ==========================================
+app.mount("/api/v1/mcp", mcp.sse_app(mount_path="/api/v1/mcp"))

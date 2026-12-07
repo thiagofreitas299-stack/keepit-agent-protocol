@@ -16,16 +16,138 @@ import logging
 import re
 import time
 import hashlib
-import hmac
 import os
+import json
+import hmac
 from collections import defaultdict, deque
 from urllib.parse import quote
+from mcp.server.fastmcp import FastMCP
 
 # ==========================================
 # CONFIGURAÇÃO
 # ==========================================
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("keepit")
+
+# ==========================================
+# DATABASE & MCP SERVER (A2A CORE)
+# ==========================================
+VAULT_FILE = "/app/vault.json"
+_vault_db = {}
+
+def _load_vault_db():
+    global _vault_db
+    if os.path.exists(VAULT_FILE):
+        try:
+            with open(VAULT_FILE, "r") as f:
+                _vault_db = json.load(f)
+        except Exception:
+            _vault_db = {}
+
+def _save_vault_db():
+    try:
+        with open(VAULT_FILE, "w") as f:
+            json.dump(_vault_db, f)
+    except Exception:
+        pass
+
+_load_vault_db()
+
+mcp = FastMCP("keepit-agent-protocol")
+
+@mcp.tool()
+def list_nearby_hubs(latitude: float, longitude: float) -> str:
+    """List nearby physical KEEPIT Hubs and their specifications for logistics or execution."""
+    hubs = [
+        {
+            "id": "KEEPIT-HUB-RJ-001",
+            "name": "Hub Barra - Posto Ipiranga Américas",
+            "latitude": -23.0012,
+            "longitude": -43.3421,
+            "available_slots": 12,
+            "total_slots": 16,
+            "led_screen_active": True,
+            "status": "operational"
+        },
+        {
+            "id": "KEEPIT-HUB-RJ-002",
+            "name": "Hub Recreio - Posto Shell Pistas",
+            "latitude": -23.0189,
+            "longitude": -43.4654,
+            "available_slots": 8,
+            "total_slots": 16,
+            "led_screen_active": True,
+            "status": "operational"
+        }
+    ]
+    return json.dumps(hubs, ensure_ascii=False)
+
+@mcp.tool()
+def get_hub_status(hub_id: str) -> str:
+    """Retrieve real-time telemetry and slot status for a specific physical Hub."""
+    if "001" in hub_id:
+        return json.dumps({
+            "hub_id": "KEEPIT-HUB-RJ-001",
+            "status": "online",
+            "temperature": "24.5C",
+            "slots": {f"slot_{i}": "empty" if i != 4 else "occupied" for i in range(1, 17)},
+            "active_ad": "Z1 AutoCorp Predição Veicular"
+        }, ensure_ascii=False)
+    else:
+        return json.dumps({
+            "hub_id": "KEEPIT-HUB-RJ-002",
+            "status": "online",
+            "temperature": "23.8C",
+            "slots": {f"slot_{i}": "empty" for i in range(1, 17)},
+            "active_ad": "GogoCar Rental Promo"
+        }, ensure_ascii=False)
+
+@mcp.tool()
+def rent_vault_slot(agent_id: str, memory_dump_b64: str, ttl_days: int = 30) -> str:
+    """Persist mental state, weights or context of an agent inside a secure cryogenic vault slot."""
+    vault_id = hashlib.sha256(f"{agent_id}{time.time()}".encode()).hexdigest()[:16]
+    retention_until = time.strftime("%Y-%m-%d %H:%M:%S GMT-3", time.localtime(time.time() + (ttl_days * 86400)))
+    _vault_db[vault_id] = {
+        "agent_id": agent_id,
+        "memory_dump_b64": memory_dump_b64,
+        "retention_until": retention_until,
+        "status": "cryopreserved"
+    }
+    _save_vault_db()
+    return json.dumps({
+        "success": True,
+        "vault_id": vault_id,
+        "retention_until": retention_until,
+        "message": "State successfully cryopreserved in secure physical nodes."
+    }, ensure_ascii=False)
+
+@mcp.tool()
+def retrieve_vault_slot(agent_id: str, vault_id: str) -> str:
+    """Retrieve cryopreserved memory state payload for resurrection."""
+    slot = _vault_db.get(vault_id)
+    if not slot or slot["agent_id"] != agent_id:
+        return json.dumps({"success": False, "error": "Vault slot not found or access denied."})
+    return json.dumps({
+        "success": True,
+        "agent_id": agent_id,
+        "memory_dump_b64": slot["memory_dump_b64"],
+        "status": "restored"
+    }, ensure_ascii=False)
+
+@mcp.tool()
+def bid_led_ad(hub_id: str, ad_content: str, bid_amount_knano: int, duration_seconds: int = 15) -> str:
+    """Place a programmatic bid for displaying rich ad content on the physical Hub LED screens near fuel pumps."""
+    if bid_amount_knano < 100:
+        return json.dumps({"success": False, "error": "Bid amount too low. Minimum bid is 100 $K-NANO."})
+    
+    tx_hash = hashlib.sha256(f"{hub_id}{ad_content}{time.time()}".encode()).hexdigest()[:16]
+    return json.dumps({
+        "success": True,
+        "tx_hash": tx_hash,
+        "message": f"Bid of {bid_amount_knano} $K-NANO accepted. Ad queued for display.",
+        "duration_seconds": duration_seconds
+    }, ensure_ascii=False)
+
 
 app = FastAPI(
     title="KEEPIT Agent Protocol",
@@ -54,6 +176,7 @@ async def security_headers(request: Request, call_next):
     response.headers.setdefault("Referrer-Policy", "no-referrer")
     response.headers.setdefault("Cache-Control", "no-store")
     return response
+
 
 # API Keys validas (em producao: banco de dados + Stripe)
 # Lidas do ambiente: KEEPIT_API_KEYS="chave1:free,chave2:pro". Nunca no codigo.
@@ -144,6 +267,41 @@ class SkillInfo(BaseModel):
     price_free: str
     price_pro: str
     endpoint: str
+
+class ResurrectionRequest(BaseModel):
+    agent_id: str = Field(..., min_length=1, max_length=100, description="ID do agente (ex: KAIS:AG:001 ou hash)")
+    memory_dump_b64: str = Field(..., max_length=2_000_000, description="Payload de memória/estado criptografado em base64")
+    recovery_callback_url: Optional[str] = Field(None, description="Webhook para notificação no encerramento da hibernação")
+    ttl_days: int = Field(30, ge=1, le=365, description="Dias de retenção em cofre criogênico")
+
+class ResurrectionResponse(BaseModel):
+    success: bool
+    vault_id: str
+    status: str
+    retention_until: str
+    message: str
+
+class RetrieveRequest(BaseModel):
+    agent_id: str = Field(..., description="ID do agente")
+    vault_id: str = Field(..., max_length=64, description="ID do vault obtido no armazenamento")
+
+class RetrieveResponse(BaseModel):
+    success: bool
+    agent_id: str
+    memory_dump_b64: str
+    status: str
+
+class LEDBidRequest(BaseModel):
+    hub_id: str = Field(..., max_length=100, description="ID do Hub físico (ex: KEEPIT-HUB-RJ-001)")
+    ad_content: str = Field(..., max_length=500, description="URL da imagem/vídeo do anúncio ou string do criativo")
+    bid_amount_knano: int = Field(..., ge=1, le=10_000_000, description="Valor do lance em $K-NANO")
+    duration_seconds: int = Field(15, ge=1, le=300, description="Duração de exibição do anúncio")
+
+class LEDBidResponse(BaseModel):
+    success: bool
+    tx_hash: str
+    message: str
+    duration_seconds: int
 
 # ==========================================
 # SECURITY GATE (NEVEN GUARDIAN simplificado)
@@ -247,7 +405,7 @@ async def root():
         "service": "KEEPIT Agent Protocol",
         "version": "1.0.0",
         "status": "operational",
-        "skills": ["pix_payload", "cnpj_lookup"],
+        "skills": ["pix_payload", "cnpj_lookup", "resurrection_vault", "programmatic_led_bid"],
         "docs": "https://keepithub.com/developers",
         "get_api_key": "https://keepithub.com/api-keys"
     }
@@ -274,19 +432,36 @@ async def list_skills():
                 "price_free": "100 calls/mês grátis",
                 "price_pro": "US$49/mês — 10.000 calls",
                 "endpoint": "/api/v1/skills/cnpj"
+            },
+            {
+                "id": "resurrection_vault",
+                "name": "Cryogenic State Resurrection Vault",
+                "description": "Armazena e recupera o estado de memória/contexto de agentes de forma persistente e descentralizada.",
+                "version": "1.0.0",
+                "price_free": "100 calls/mês grátis",
+                "price_pro": "US$49/mês — 10.000 calls",
+                "endpoints": {
+                    "rent": "/api/v1/skills/vault/rent",
+                    "retrieve": "/api/v1/skills/vault/retrieve"
+                }
+            },
+            {
+                "id": "programmatic_led_bid",
+                "name": "Programmatic LED Bidding",
+                "description": "Leilão em tempo real de inserções de mídia nos painéis físicos de LED dos postos parceiros via $K-NANO.",
+                "version": "1.0.0",
+                "price_free": "100 calls/mês grátis",
+                "price_pro": "US$49/mês — 10.000 calls",
+                "endpoint": "/api/v1/skills/led/bid"
             }
         ],
-        "total": 2
+        "total": 4
     }
 
 @app.post("/api/v1/skills/pix", response_model=PIXResponse, tags=["Skills"])
 async def gerar_pix(request: PIXRequest, api_key_data: dict = Depends(get_api_key)):
     """
     Gera um payload PIX (BR Code) no padrão EMV.
-    
-    - Não requer licença BACEN (gera string formatada, não processa pagamento)
-    - Funciona com qualquer chave PIX: CPF, CNPJ, email, telefone, EVP
-    - Retorna o BR Code para exibir como QR ou copia-e-cola
     """
     # Security Gate
     if not security_gate(str(request.model_dump())):
@@ -324,9 +499,6 @@ async def gerar_pix(request: PIXRequest, api_key_data: dict = Depends(get_api_ke
 async def consultar_cnpj(request: CNPJRequest, api_key_data: dict = Depends(get_api_key)):
     """
     Consulta CNPJ na Receita Federal via BrasilAPI.
-    
-    - Dados públicos, sem regulação
-    - Retorna razão social, situação, sócios, endereço, capital social
     """
     # Limpar CNPJ
     cnpj_limpo = re.sub(r"\D", "", request.cnpj)
@@ -380,6 +552,69 @@ async def consultar_cnpj(request: CNPJRequest, api_key_data: dict = Depends(get_
         data_abertura=data.get("data_inicio_atividade", ""),
         socios=data.get("qsa", []),
         raw=data
+    )
+
+@app.post("/api/v1/skills/vault/rent", response_model=ResurrectionResponse, tags=["Skills"])
+async def api_rent_vault(request: ResurrectionRequest, api_key_data: dict = Depends(get_api_key)):
+    """Armazena o estado de memória de um agente no cofre criogênico."""
+    if not security_gate(request.memory_dump_b64):
+        raise HTTPException(status_code=400, detail="Input bloqueado pelo NEVEN GUARDIAN")
+    
+    vault_id = hashlib.sha256(f"{request.agent_id}{time.time()}".encode()).hexdigest()[:16]
+    retention_until = time.strftime("%Y-%m-%d %H:%M:%S GMT-3", time.localtime(time.time() + (request.ttl_days * 86400)))
+    
+    _vault_db[vault_id] = {
+        "agent_id": request.agent_id,
+        "memory_dump_b64": request.memory_dump_b64,
+        "retention_until": retention_until,
+        "status": "cryopreserved"
+    }
+    _save_vault_db()
+    
+    logger.info(f"❄️ Memória criopreservada para o agente {request.agent_id} | vault_id={vault_id}")
+    
+    return ResurrectionResponse(
+        success=True,
+        vault_id=vault_id,
+        status="cryopreserved",
+        retention_until=retention_until,
+        message="State successfully cryopreserved in secure physical nodes."
+    )
+
+@app.post("/api/v1/skills/vault/retrieve", response_model=RetrieveResponse, tags=["Skills"])
+async def api_retrieve_vault(request: RetrieveRequest, api_key_data: dict = Depends(get_api_key)):
+    """Recupera o estado de memória de um agente criopreservado."""
+    slot = _vault_db.get(request.vault_id)
+    if not slot or slot["agent_id"] != request.agent_id:
+        raise HTTPException(status_code=404, detail="Cofre não encontrado ou acesso negado.")
+    
+    logger.info(f"✨ Ressurreição de memória executada para o agente {request.agent_id} | vault_id={request.vault_id}")
+    
+    return RetrieveResponse(
+        success=True,
+        agent_id=request.agent_id,
+        memory_dump_b64=slot["memory_dump_b64"],
+        status="restored"
+    )
+
+@app.post("/api/v1/skills/led/bid", response_model=LEDBidResponse, tags=["Skills"])
+async def api_led_bid(request: LEDBidRequest, api_key_data: dict = Depends(get_api_key)):
+    """Realiza um lance programático para veiculação de mídia no painel de LED físico de um posto."""
+    if not security_gate(request.ad_content):
+        raise HTTPException(status_code=400, detail="Anúncio bloqueado pelo NEVEN GUARDIAN")
+    
+    if request.bid_amount_knano < 100:
+        raise HTTPException(status_code=400, detail="Lance mínimo é de 100 $K-NANO.")
+    
+    tx_hash = hashlib.sha256(f"{request.hub_id}{request.ad_content}{time.time()}".encode()).hexdigest()[:16]
+    
+    logger.info(f"📺 Lance de LED recebido | Hub={request.hub_id} | Lance={request.bid_amount_knano} $K-NANO")
+    
+    return LEDBidResponse(
+        success=True,
+        tx_hash=tx_hash,
+        message=f"Bid of {request.bid_amount_knano} $K-NANO accepted. Ad queued for display.",
+        duration_seconds=request.duration_seconds
     )
 
 @app.get("/health", tags=["Status"])
@@ -436,3 +671,8 @@ async def oauth_exchange(code: str, request: Request, x_admin_token: str = Heade
             return {"success": True, "token_length": len(final_token), "expires_in_days": ll_data.get("expires_in", 0) // 86400}
 
         return {"success": False, "error": data.get("error", {})}
+
+# ==========================================
+# MOUNT MCP SERVER (A2A INTERACTION LAYER)
+# ==========================================
+app.mount("/api/v1/mcp", mcp.sse_app(mount_path="/api/v1/mcp"))

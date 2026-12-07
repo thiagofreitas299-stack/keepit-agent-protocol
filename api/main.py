@@ -16,7 +16,10 @@ import logging
 import re
 import time
 import hashlib
-from collections import defaultdict
+import hmac
+import os
+from collections import defaultdict, deque
+from urllib.parse import quote
 
 # ==========================================
 # CONFIGURAÇÃO
@@ -31,12 +34,26 @@ app = FastAPI(
     contact={"name": "KEEPIT", "url": "https://keepithub.com"},
 )
 
+# CORS: a API usa chave em cabecalho (sem cookies), mas nao precisa aceitar qualquer metodo/cabecalho.
+# Origens extras via KEEPIT_CORS_ORIGINS="https://a.com,https://b.com". Padrao: "*" so para GET/POST/OPTIONS.
+_cors_origins = [o.strip() for o in os.getenv("KEEPIT_CORS_ORIGINS", "*").split(",") if o.strip()]
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=_cors_origins,
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["Content-Type", "X-API-Key"],
 )
+
+
+@app.middleware("http")
+async def security_headers(request: Request, call_next):
+    response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "no-referrer")
+    response.headers.setdefault("Cache-Control", "no-store")
+    return response
 
 # API Keys validas (em producao: banco de dados + Stripe)
 # Lidas do ambiente: KEEPIT_API_KEYS="chave1:free,chave2:pro". Nunca no codigo.
@@ -58,19 +75,43 @@ def _load_api_keys() -> Dict[str, Dict[str, Any]]:
 
 VALID_API_KEYS = _load_api_keys()
 
-# Rate limiting simples (em produção: Redis)
-rate_limit_store: Dict[str, list] = defaultdict(list)
+# Rate limiting em memoria (janela deslizante). Em producao com varios workers: Redis.
+# Dois limites combinados: por IP (inclusive tentativas de chave invalida) e por chave.
+RATE_WINDOW_S = 60
+RATE_PER_IP = int(os.getenv("KEEPIT_RATE_PER_IP", "30"))
+RATE_FAILED_AUTH_PER_IP = int(os.getenv("KEEPIT_RATE_FAILED_AUTH_PER_IP", "5"))
+RATE_PER_KEY = int(os.getenv("KEEPIT_RATE_PER_KEY", "60"))
+_hits: Dict[str, deque] = defaultdict(deque)
+
+
+def _client_ip(request: Request) -> str:
+    # Atras do nginx local, o IP real vem em X-Real-IP; so confia nele se a conexao veio do proprio host.
+    peer = request.client.host if request.client else "unknown"
+    if peer in ("127.0.0.1", "::1"):
+        return request.headers.get("x-real-ip", peer)
+    return peer
+
+
+def _allow(bucket: str, limit: int) -> bool:
+    now = time.monotonic()
+    q = _hits[bucket]
+    while q and now - q[0] > RATE_WINDOW_S:
+        q.popleft()
+    if len(q) >= limit:
+        return False
+    q.append(now)
+    return True
 
 # ==========================================
 # MODELOS
 # ==========================================
 class PIXRequest(BaseModel):
-    chave: str = Field(..., description="Chave PIX (CPF, CNPJ, email, telefone ou EVP)")
-    valor: Optional[float] = Field(None, description="Valor em BRL (None = valor aberto)")
-    nome_recebedor: str = Field(..., description="Nome do recebedor (máx 25 chars)")
-    cidade: str = Field(..., description="Cidade do recebedor (máx 15 chars)")
+    chave: str = Field(..., min_length=1, max_length=77, description="Chave PIX (CPF, CNPJ, email, telefone ou EVP)")
+    valor: Optional[float] = Field(None, gt=0, le=1_000_000, description="Valor em BRL (None = valor aberto)")
+    nome_recebedor: str = Field(..., min_length=1, max_length=25, description="Nome do recebedor (máx 25 chars)")
+    cidade: str = Field(..., min_length=1, max_length=15, description="Cidade do recebedor (máx 15 chars)")
     txid: Optional[str] = Field(None, description="ID da transação (máx 25 chars alfanum)")
-    descricao: Optional[str] = Field(None, description="Descrição do pagamento")
+    descricao: Optional[str] = Field(None, max_length=72, description="Descrição do pagamento")
 
 class PIXResponse(BaseModel):
     success: bool
@@ -80,7 +121,7 @@ class PIXResponse(BaseModel):
     txid: str
 
 class CNPJRequest(BaseModel):
-    cnpj: str = Field(..., description="CNPJ (apenas números ou formatado)")
+    cnpj: str = Field(..., max_length=25, description="CNPJ (apenas números ou formatado)")
 
 class CNPJResponse(BaseModel):
     success: bool
@@ -128,10 +169,27 @@ def security_gate(data: str) -> bool:
 # ==========================================
 # AUTENTICAÇÃO
 # ==========================================
-def get_api_key(x_api_key: str = Header(..., alias="X-API-Key")):
-    if x_api_key not in VALID_API_KEYS:
+def get_api_key(request: Request, x_api_key: str = Header(..., alias="X-API-Key")):
+    ip = _client_ip(request)
+    if not _allow(f"ip:{ip}", RATE_PER_IP):
+        raise HTTPException(status_code=429, detail="Muitas requisicoes. Tente novamente em instantes.", headers={"Retry-After": str(RATE_WINDOW_S)})
+    # Comparacao em tempo constante contra cada chave valida
+    matched = None
+    for k in VALID_API_KEYS:
+        if hmac.compare_digest(k.encode(), x_api_key.encode()):
+            matched = k
+    if matched is None:
+        # Tentativa com chave invalida conta num limite bem menor por IP (anti forca bruta)
+        if not _allow(f"fail:{ip}", RATE_FAILED_AUTH_PER_IP):
+            raise HTTPException(status_code=429, detail="Muitas tentativas. Tente novamente em instantes.", headers={"Retry-After": str(RATE_WINDOW_S)})
         raise HTTPException(status_code=401, detail="API key inválida. Obtenha em keepithub.com/api-keys")
-    return VALID_API_KEYS[x_api_key]
+    if not _allow(f"key:{hashlib.sha256(matched.encode()).hexdigest()[:16]}", RATE_PER_KEY):
+        raise HTTPException(status_code=429, detail="Limite de chamadas por minuto atingido.", headers={"Retry-After": str(RATE_WINDOW_S)})
+    info = VALID_API_KEYS[matched]
+    if info["calls_used"] >= info["calls_limit"]:
+        raise HTTPException(status_code=402, detail="Cota do plano esgotada. Veja keepithub.com/api-keys")
+    info["calls_used"] += 1
+    return info
 
 # ==========================================
 # GERADOR PIX EMV (BR Code)
@@ -246,10 +304,11 @@ async def gerar_pix(request: PIXRequest, api_key_data: dict = Depends(get_api_ke
             txid=txid,
             descricao=request.descricao or ""
         )
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Erro ao gerar PIX: {str(e)}")
+    except Exception:
+        logger.exception("Erro ao gerar PIX")
+        raise HTTPException(status_code=500, detail="Erro ao gerar PIX")
 
-    qr_url = f"https://api.qrserver.com/v1/create-qr-code/?data={br_code}&size=300x300"
+    qr_url = f"https://api.qrserver.com/v1/create-qr-code/?data={quote(br_code, safe='')}&size=300x300"
 
     logger.info(f"✅ PIX gerado | chave={request.chave[:5]}... | valor={request.valor}")
 
@@ -330,9 +389,14 @@ async def health():
 # OAuth exchange endpoint para Instagram
 # Credenciais lidas do ambiente (.env local ou variaveis do servidor). Nunca no codigo.
 @app.get("/oauth-exchange", tags=["Auth"])
-async def oauth_exchange(code: str):
-    """Troca codigo OAuth por token de acesso Instagram"""
-    import os
+async def oauth_exchange(code: str, request: Request, x_admin_token: str = Header("", alias="X-Admin-Token")):
+    """Troca codigo OAuth por token de acesso Instagram. Somente administrador (X-Admin-Token)."""
+    admin = os.getenv("KEEPIT_ADMIN_TOKEN", "")
+    # Sem token configurado, o endpoint fica desligado. Antes qualquer visitante podia trocar o token salvo.
+    if not admin or not hmac.compare_digest(admin.encode(), x_admin_token.encode()):
+        if not _allow(f"fail:{_client_ip(request)}", RATE_FAILED_AUTH_PER_IP):
+            raise HTTPException(status_code=429, detail="Muitas tentativas.")
+        raise HTTPException(status_code=403, detail="Acesso restrito")
     APP_ID = os.getenv("META_APP_ID")
     APP_SECRET = os.getenv("META_APP_SECRET")
     REDIRECT_URI = os.getenv("META_REDIRECT_URI", "https://keepithub.com/oauth/callback")
